@@ -45,7 +45,54 @@ app.get('/support', (req, res) => {
     });
 });
 
-// 2. Main Fetch & Mix Endpoint (mounted on both / and /api so the
+// 2. Probe: can this Vercel deployment reach convert1s? (diagnostic only)
+// GET /probe-convert1s?url=<youtube-url>
+// POSTs to hub.convert1s.com (same flow as the bot's convert1s tier),
+// polls the statusUrl up to 2x (2s apart), returns the outcome.
+// Kept under ~9s total so it fits the Vercel Hobby 10s function limit.
+// If the conversion is still processing, the statusUrl is returned so
+// the caller can finish polling it from anywhere.
+app.get('/probe-convert1s', async (req, res) => {
+    const videoUrl = req.query.url;
+    if (!videoUrl) return res.status(400).json({ error: "Please provide a 'url' parameter." });
+    const t0 = Date.now();
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    try {
+        const postRes = await axios.post('https://hub.convert1s.com/api/download', {
+            url: videoUrl, os: 'macos',
+            output: { type: 'audio', format: 'mp3', quality: '' },
+            audio: { bitrate: '128k' }
+        }, {
+            headers: {
+                'Origin': 'https://media.ytmp3.gg',
+                'Referer': 'https://media.ytmp3.gg/',
+                'Content-Type': 'application/json',
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            },
+            timeout: 8000
+        });
+        const statusUrl = postRes.data && postRes.data.statusUrl;
+        if (!statusUrl) {
+            return res.json({ reachable: false, stage: 'post', postStatus: postRes.status, ms: Date.now() - t0, body: String(postRes.data).slice(0, 200) });
+        }
+        let status = null, downloadUrl = null;
+        for (let i = 0; i < 2; i++) {
+            await sleep(2000);
+            try {
+                const st = await axios.get(statusUrl, { timeout: 4000 });
+                status = st.data && st.data.status;
+                if (status === 'completed' && st.data.downloadUrl) { downloadUrl = st.data.downloadUrl; break; }
+                if (status === 'failed' || status === 'error') break;
+            } catch (e) { /* keep polling */ }
+        }
+        return res.json({ reachable: true, stage: 'poll', title: postRes.data.title || null, duration: postRes.data.duration || null, status, downloadUrl, statusUrl, ms: Date.now() - t0 });
+    } catch (e) {
+        const code = e.response ? e.response.status : null;
+        return res.json({ reachable: false, stage: 'post', postStatus: code, error: e.message, ms: Date.now() - t0 });
+    }
+});
+
+// 3. Main Fetch & Mix Endpoint (mounted on both / and /api so the
 // same deployment can also serve the downloader page at /)
 app.get(['/', '/api'], async (req, res) => {
     const videoUrl = req.query.url;
